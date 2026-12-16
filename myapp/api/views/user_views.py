@@ -1,6 +1,7 @@
 import os
 import json
 import smtplib
+from urllib.parse import quote
 from datetime import datetime, time
 from dotenv import load_dotenv
 from myapp.settings import BASE_DIR
@@ -20,6 +21,7 @@ from rest_framework.permissions import (
     IsAuthenticatedOrReadOnly,
     IsAuthenticated,
 )
+from rest_framework.exceptions import MethodNotAllowed
 from rest_framework.response import Response
 from rest_framework.reverse import reverse
 from rest_framework.views import APIView
@@ -33,6 +35,7 @@ from myapp.api.serializers import (
     OutreachStudentSerializer,
     OfficerSerializer,
     InductionClassSerializer,
+    InductionClassPublicSerializer,
     PermissionGroupSerializer,
     MajorSerializer,
     DegreeLevelSerializer,
@@ -64,7 +67,7 @@ from myapp.api import exceptions as act_exceptions
 from django.urls import reverse
 from django.http import Http404
 from django.utils import timezone
-from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
+from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode, url_has_allowed_host_and_scheme
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import authenticate, login, logout, get_user_model
 from django.contrib.auth.models import Group
@@ -253,6 +256,24 @@ class InductionClassViewSet(ModelViewSet):
     serializer_class = InductionClassSerializer
     permission_classes = [IsAuthenticated]
 
+    # Reading everyone's schedules and changing classes: officers only.
+    # Submitting and reading one's own availability stays open to logged-in users.
+    ADMIN_ACTIONS = {
+        "create", "update", "partial_update", "destroy",
+        "list_all_availabilities", "get_inductee_availabilities",
+    }
+
+    def get_permissions(self):
+        if self.action in self.ADMIN_ACTIONS:
+            return [IsAuthenticated(), HasAdminPermissions()]
+        return [IsAuthenticated()]
+
+    def get_serializer_class(self):
+        # Non-officers don't get the class's submitted schedules or rollover points
+        if self.action in ("list", "retrieve") and not is_admin(self.request.user):
+            return InductionClassPublicSerializer
+        return InductionClassSerializer
+
     def get_curr_induction_class(self):
         """
         Select the induction class with earliest start date with an end date later than today
@@ -358,25 +379,32 @@ class InductionClassViewSet(ModelViewSet):
 
 class UserProfileViewSet(ModelViewSet):
     serializer_class = CustomUserSerializer
+    permission_classes = [IsAuthenticated]
+
+    def create(self, request, *args, **kwargs):
+        # Accounts are created through the register page only
+        raise MethodNotAllowed(request.method)
 
     def get_queryset(self, user):
         queryset = CustomUser.objects.filter(user_id = user.user_id)
         return queryset
 
-    def get_data(self, user):
+    def get_data(self, user, viewer):
+        # The induction class's schedules and rollover points are for officers only
+        class_serializer = InductionClassSerializer if is_admin(viewer) else InductionClassPublicSerializer
         serializer = CustomUserSerializer(user)
         serializer_data = serializer.data
 
         if user.groups.filter(name='inductee').exists():
             inductee = Inductee.objects.filter(user=user.user_id).first()
             serializer_data['Inductee'] = InducteeSerializer(inductee).data
-            serializer_data['induction_class'] = InductionClassSerializer(user.induction_class).data
+            serializer_data['induction_class'] = class_serializer(user.induction_class).data
 
         if user.groups.filter(name='member').exists():
             member = Member.objects.filter(user=user.user_id).first()
             serializer_data['Member'] = MemberSerializer(member).data
             if (user.induction_class):
-                serializer_data['induction_class'] = InductionClassSerializer(user.induction_class).data
+                serializer_data['induction_class'] = class_serializer(user.induction_class).data
 
         if user.groups.filter(name='outreach').exists():
             outreach = OutreachStudent.objects.filter(user=user.user_id).first()
@@ -394,7 +422,7 @@ class UserProfileViewSet(ModelViewSet):
             user = get_object_or_404(CustomUser, user_id = user_id)
         except:
             user = request.user
-        return self.get_data(user)
+        return self.get_data(user, request.user)
 
     @action(detail=False, methods=["POST"], url_path="edit")
     def edit_profile(self, request):
@@ -517,6 +545,16 @@ def PermissionsView(request):
 ## Authentication Form Methods
 #################################################################
 
+def safe_next(request):
+    # Follow ?next= only when it points to this site (no open redirect)
+    next_page = request.GET.get("next")
+    if next_page and url_has_allowed_host_and_scheme(
+        next_page, allowed_hosts={request.get_host()}, require_https=request.is_secure()
+    ):
+        return next_page
+    return None
+
+
 def log_in(request):
     if request.user.is_authenticated:
         return redirect("spa")
@@ -534,8 +572,8 @@ def log_in(request):
             if user is not None:
                 login(request, user)
 
-                # if there is a ?next=
-                next_page = request.GET.get("next")
+                # if there is a ?next= on this site
+                next_page = safe_next(request)
                 if next_page:
                     return redirect(next_page)
                 return redirect("spa")
@@ -574,8 +612,8 @@ def register(request):
             # login user directly
             login(request, user)
 
-            # if there is a ?next=
-            next_page = request.GET.get("next")
+            # if there is a ?next= on this site
+            next_page = safe_next(request)
             if next_page:
                 return redirect(next_page)
             return redirect("spa")
@@ -642,7 +680,8 @@ def password_reset(request):
                 except Exception as e:
                     # Catch other potential exceptions during email sending
                     print(f"An error occurred: {e}")
-                return redirect("password_reset_done")
+            # Same answer whether or not the email has an account
+            return redirect("password_reset_done")
         return render(request, "registration/password_reset.html", {"form": form})
 
 
@@ -684,8 +723,9 @@ def password_reset_complete(request, email):
     if request.user.is_authenticated:
         return redirect("spa")
 
+    # The email goes into the login link's query string: encode it
     return render(
-        request, "registration/password_reset_complete.html", {"email": email}
+        request, "registration/password_reset_complete.html", {"email": quote(email, safe="@")}
     )
 
 
@@ -867,6 +907,13 @@ def outreach_form(request, token):
         )
 
     curr_quarter = Quarter.objects.get(name=quarter_name)
+
+    # The form is only open during its quarter
+    today = datetime.now().date()
+    if not (curr_quarter.start_date <= today < curr_quarter.end_date):
+        return render(
+            request, "registration/outreach_form_invalid.html", {"error": "form_closed"}
+        )
 
     user = request.user
 

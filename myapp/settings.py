@@ -29,6 +29,12 @@ SECRET_KEY = os.getenv('DJANGO_SECRET_KEY')
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True if "DJANGO_DEBUG" not in os.environ else os.environ["DJANGO_DEBUG"] == "True"
 
+# Login and CSRF cookies only over HTTPS when debug is off (production).
+# A debug-off server on plain http (e.g. a test VM) sets DJANGO_COOKIE_SECURE=False.
+_cookie_secure = os.environ.get("DJANGO_COOKIE_SECURE")
+SESSION_COOKIE_SECURE = (_cookie_secure == "True") if _cookie_secure is not None else not DEBUG
+CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
+
 ALLOWED_HOSTS = ["localhost", "portal.hknucsd.com", "127.0.0.1"]
 
 

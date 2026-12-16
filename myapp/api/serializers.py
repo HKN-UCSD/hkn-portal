@@ -1,3 +1,4 @@
+from rest_framework.exceptions import ValidationError
 from rest_framework.serializers import ModelSerializer, FloatField
 from rest_framework.fields import DateTimeField
 from django.db.models import JSONField
@@ -193,6 +194,13 @@ class OfficerSerializer(ModelSerializer):
         ]
 
 
+class InductionClassPublicSerializer(ModelSerializer):
+    """An induction class without its submitted schedules or rollover points."""
+    class Meta:
+        model = InductionClass
+        fields = ["name", "start_date", "end_date", "academic_year"]
+
+
 class InductionClassSerializer(ModelSerializer):
     class Meta:
         model = InductionClass
@@ -224,6 +232,14 @@ class HousePointRecordSerializer(ModelSerializer):
         model = HousePointRecord
         fields = ["id", "house", "points", "description", "date_added", "added_by"]
         read_only_fields = ["id", "date_added"]
+
+    def validate_points(self, value):
+        # Infinite or huge points break every house page
+        from myapp.api.utils_points import points_error
+        error = points_error(value)
+        if error:
+            raise ValidationError(error)
+        return value
 
 
 class HouseMembershipSerializer(ModelSerializer):
