@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.fields import BooleanField
 from django.shortcuts import get_object_or_404
+from django.core.exceptions import ValidationError
 from django.db.models import Sum, Count
 from django.utils import timezone
 
@@ -12,6 +13,24 @@ from myapp.api.models.users import CustomUser
 from myapp.api.serializers import HouseSerializer, HousePointRecordSerializer, HouseMembershipSerializer, EventActionRecordPostSerializer
 from myapp.api.permissions import IsStaffOrReadOnly, IsHouseLeaderOrReadOnly, IsHouseLeaderOfMember, is_admin
 from myapp.api.utils_points import points_error
+
+
+def wants_house_leader(data):
+    """Whether a request body asks for is_house_leader true (DRF's BooleanField rules)."""
+    try:
+        return data.get("is_house_leader") in BooleanField.TRUE_VALUES
+    except (AttributeError, TypeError):
+        # Not a dict, or an unhashable value: the serializer rejects it with a 400
+        return False
+
+
+def user_has_house(data):
+    """Whether the user named in a membership request body already has a house."""
+    try:
+        return HouseMembership.objects.filter(user__user_id=data.get("user")).exists()
+    except (AttributeError, TypeError, ValueError, ValidationError):
+        # Not a dict or not a valid id: the serializer rejects it with a 400
+        return False
 
 
 def is_leader_of(user, house):
@@ -105,9 +124,20 @@ class HouseMembershipViewSet(viewsets.ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         # Only officers make house leaders
-        if not is_admin(request.user) and request.data.get("is_house_leader") in BooleanField.TRUE_VALUES:
+        if not is_admin(request.user) and wants_house_leader(request.data):
             raise PermissionDenied("Only officers can make house leaders.")
+        # Leaders can't pull someone out of another house: a user has one house
+        if not is_admin(request.user) and user_has_house(request.data):
+            raise PermissionDenied("This user is already in a house; ask an officer to move them.")
         return super().create(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        # Leaders remove plain members of a house they lead, nobody else
+        if not is_admin(request.user):
+            membership = self.get_object()
+            if membership.is_house_leader or not is_leader_of(request.user, membership.house):
+                raise PermissionDenied("You can only remove members of a house you lead.")
+        return super().destroy(request, *args, **kwargs)
 
     def update(self, request, *args, **kwargs):
         # Only officers change who leads, or move a membership to another house or user

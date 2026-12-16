@@ -23,6 +23,7 @@ from myapp.api.serializers import (
 )
 from myapp.api.permissions import HasAdminPermissions, is_admin
 from myapp.api import exceptions as act_exceptions
+import math
 import logging
 
 # Actions a user takes for themselves; they never carry points
@@ -147,6 +148,9 @@ class EventActionRecordViewSet(ModelViewSet):
         data = {"points": request.data["points"]} if "points" in request.data else {}
         serializer = self.get_serializer(record, data=data, partial=True)
         serializer.is_valid(raise_exception=True)
+        # Infinite or NaN points break every page that shows them
+        if not math.isfinite(serializer.validated_data.get("points", record.points)):
+            return Response({"points": ["Points must be a finite number"]}, status=status.HTTP_400_BAD_REQUEST)
         serializer.save()
         return Response(serializer.data)
 
@@ -193,6 +197,8 @@ class EventActionRecordViewSet(ModelViewSet):
                     data["points"] = 0
                 write_serializer = self.get_serializer(data=data)
                 write_serializer.is_valid(raise_exception=True)
+                if not math.isfinite(write_serializer.validated_data.get("points", 0)):
+                    return Response({"points": ["Points must be a finite number"]}, status=status.HTTP_400_BAD_REQUEST)
                 self.perform_create(write_serializer)
                 headers = self.get_success_headers(write_serializer.data)
                 return Response(write_serializer.data, status=status.HTTP_201_CREATED, headers=headers)
