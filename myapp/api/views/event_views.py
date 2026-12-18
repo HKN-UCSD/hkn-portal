@@ -5,8 +5,10 @@ from rest_framework.permissions import (
     IsAuthenticated,
     IsAuthenticatedOrReadOnly,
 )
-from rest_framework.decorators import action, api_view
+from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
+import uuid
 
 from myapp.api.models.events import Event, EventType, EventActionRecord
 from myapp.api.models.users import CustomUser
@@ -21,7 +23,23 @@ from myapp.api.serializers import (
 )
 from myapp.api.permissions import HasAdminPermissions, is_admin
 from myapp.api import exceptions as act_exceptions
+import math
 import logging
+
+# Actions a user takes for themselves; they never carry points
+SELF_POINTLESS_ACTIONS = ("RSVP", "Sign In")
+
+
+def event_visible_to(user, event):
+    """Same rule as EventViewSet.get_queryset: what GET /api/events/<id>/ returns."""
+    if is_admin(user):
+        return True
+    if event.is_draft:
+        return False
+    return event.anon_viewable or event.view_groups.filter(
+        pk__in=user.groups.values("pk")
+    ).exists()
+
 
 class EventViewSet(ModelViewSet):
     def get_serializer_class(self):
@@ -121,6 +139,21 @@ class EventActionRecordViewSet(ModelViewSet):
 
             return qs.filter(acted_on=self.request.user, event__pk = eventid)
 
+    def update(self, request, *args, **kwargs):
+        # Records are changed by officers only, and only their points
+        # (the officer console sends PATCH {"points": n}).
+        record = self.get_object()
+        if not is_admin(request.user):
+            raise PermissionDenied("Only officers can edit records.")
+        data = {"points": request.data["points"]} if "points" in request.data else {}
+        serializer = self.get_serializer(record, data=data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        # Infinite or NaN points break every page that shows them
+        if not math.isfinite(serializer.validated_data.get("points", record.points)):
+            return Response({"points": ["Points must be a finite number"]}, status=status.HTTP_400_BAD_REQUEST)
+        serializer.save()
+        return Response(serializer.data)
+
     def destroy(self, request, *args, **kwargs):
         # TODO: remove users' ability to check themselves off
         record = self.get_object()
@@ -149,9 +182,26 @@ class EventActionRecordViewSet(ModelViewSet):
             serializer = EventActionRecordPostSerializer(data=request.data)
             if serializer.is_valid():
                 action = serializer.data["action"]
+                event = serializer.validated_data.get("event")
+
+                # No RSVP or Sign In on events the user can't see
+                if (action in SELF_POINTLESS_ACTIONS and event is not None
+                        and not event_visible_to(request.user, event)):
+                    return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+
                 event_action.all[action](request, serializer.data)
 
-                return super().create(request, *args, **kwargs)
+                # RSVP and Sign In store 0 points, whatever the request sent
+                data = request.data.copy()
+                if action in SELF_POINTLESS_ACTIONS:
+                    data["points"] = 0
+                write_serializer = self.get_serializer(data=data)
+                write_serializer.is_valid(raise_exception=True)
+                if not math.isfinite(write_serializer.validated_data.get("points", 0)):
+                    return Response({"points": ["Points must be a finite number"]}, status=status.HTTP_400_BAD_REQUEST)
+                self.perform_create(write_serializer)
+                headers = self.get_success_headers(write_serializer.data)
+                return Response(write_serializer.data, status=status.HTTP_201_CREATED, headers=headers)
             else:
                 return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         except act_exceptions.ForbiddenException as e:
@@ -178,8 +228,21 @@ class EventActionRecordViewSet(ModelViewSet):
         serializer.save(user=self.request.user)
 
 
+def can_read_records_of(user, other_user_id):
+    """Officers read anyone's records; everyone else only their own."""
+    if is_admin(user):
+        return True
+    try:
+        return uuid.UUID(str(other_user_id)) == user.user_id
+    except ValueError:
+        return False
+
+
 @api_view(["GET"])
+@permission_classes([IsAuthenticated])
 def EventActionRecordsForEventUserPair(request, event_pk, other_user_id):
+    if not can_read_records_of(request.user, other_user_id):
+        raise PermissionDenied()
     serializer = EventActionRecordGetSerializer(
         EventActionRecord.objects.filter(
             event__pk=event_pk, acted_on__user_id=other_user_id
@@ -193,7 +256,10 @@ def EventActionRecordsForEventUserPair(request, event_pk, other_user_id):
     raise act_exceptions.ForbiddenException
 
 @api_view(["GET"])
+@permission_classes([IsAuthenticated])
 def EventActionRecordsForUser(request,user_id):
+    if not can_read_records_of(request.user, user_id):
+        raise PermissionDenied()
     serializer = EventActionRecordGetSerializer(
         EventActionRecord.objects.filter(
             acted_on__user_id=user_id

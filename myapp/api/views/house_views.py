@@ -1,7 +1,10 @@
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import api_view, permission_classes, action
 from rest_framework.response import Response
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.fields import BooleanField
 from django.shortcuts import get_object_or_404
+from django.core.exceptions import ValidationError
 from django.db.models import Sum, Count
 from django.utils import timezone
 
@@ -9,6 +12,30 @@ from myapp.api.models.houses import House, HousePointRecord, HouseMembership, Sy
 from myapp.api.models.users import CustomUser
 from myapp.api.serializers import HouseSerializer, HousePointRecordSerializer, HouseMembershipSerializer, EventActionRecordPostSerializer
 from myapp.api.permissions import IsStaffOrReadOnly, IsHouseLeaderOrReadOnly, IsHouseLeaderOfMember, is_admin
+from myapp.api.utils_points import points_error
+
+
+def wants_house_leader(data):
+    """Whether a request body asks for is_house_leader true (DRF's BooleanField rules)."""
+    try:
+        return data.get("is_house_leader") in BooleanField.TRUE_VALUES
+    except (AttributeError, TypeError):
+        # Not a dict, or an unhashable value: the serializer rejects it with a 400
+        return False
+
+
+def user_has_house(data):
+    """Whether the user named in a membership request body already has a house."""
+    try:
+        return HouseMembership.objects.filter(user__user_id=data.get("user")).exists()
+    except (AttributeError, TypeError, ValueError, ValidationError):
+        # Not a dict or not a valid id: the serializer rejects it with a 400
+        return False
+
+
+def is_leader_of(user, house):
+    """Whether the user is currently a leader of this house."""
+    return HouseMembership.objects.filter(user=user, house=house, is_house_leader=True).exists()
 
 
 class HouseViewSet(viewsets.ModelViewSet):
@@ -20,7 +47,8 @@ class HouseViewSet(viewsets.ModelViewSet):
 class HousePointRecordViewSet(viewsets.ModelViewSet):
     queryset = HousePointRecord.objects.all().order_by('-date_added')
     serializer_class = HousePointRecordSerializer
-    permission_classes = [permissions.IsAuthenticated, IsHouseLeaderOrReadOnly]
+    # Writes are for officers only; leaders use add-member-points for their own house
+    permission_classes = [permissions.IsAuthenticated, IsStaffOrReadOnly]
 
     def get_queryset(self):
         queryset = HousePointRecord.objects.all().order_by('-date_added')
@@ -55,7 +83,8 @@ class HousePointRecordViewSet(viewsets.ModelViewSet):
             except HouseMembership.DoesNotExist:
                 pass
 
-        serializer.save()
+        # A record's house and who added it never change
+        serializer.save(house=record.house, added_by=record.added_by)
 
     def perform_destroy(self, instance):
         # Only allow the user who added the points or an admin to delete them
@@ -90,6 +119,31 @@ class HouseMembershipViewSet(viewsets.ModelViewSet):
         if user is not None:
             queryset = queryset.filter(user__user_id=user)
         return queryset
+
+    LEADER_ONLY_FIELDS = ("is_house_leader", "house", "user")
+
+    def create(self, request, *args, **kwargs):
+        # Only officers make house leaders
+        if not is_admin(request.user) and wants_house_leader(request.data):
+            raise PermissionDenied("Only officers can make house leaders.")
+        # Leaders can't pull someone out of another house: a user has one house
+        if not is_admin(request.user) and user_has_house(request.data):
+            raise PermissionDenied("This user is already in a house; ask an officer to move them.")
+        return super().create(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        # Leaders remove plain members of a house they lead, nobody else
+        if not is_admin(request.user):
+            membership = self.get_object()
+            if membership.is_house_leader or not is_leader_of(request.user, membership.house):
+                raise PermissionDenied("You can only remove members of a house you lead.")
+        return super().destroy(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        # Only officers change who leads, or move a membership to another house or user
+        if not is_admin(request.user) and any(key in request.data for key in self.LEADER_ONLY_FIELDS):
+            raise PermissionDenied("Only officers can change a membership's leader flag, house or user.")
+        return super().update(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         # Check if the user is a house leader of the house they're trying to add a member to
@@ -226,11 +280,12 @@ def get_house_points_history(request, house_name):
 @permission_classes([permissions.IsAuthenticated])
 def get_user_point_history(request, user_id):
     """Get all point records given to a specific user"""
-    member = get_object_or_404(CustomUser, user_id=user_id)
-
-    # Permission check: allow officer
+    # Permission check first: allow officer (checking after the lookup told
+    # non-officers which user ids exist)
     if not is_admin(request.user):
         return Response({'detail': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
+
+    member = get_object_or_404(CustomUser, user_id=user_id)
 
     # Exclude records with 0 points from history
     records = HousePointRecord.objects.filter(member=member).exclude(points=0).order_by('date_added')
@@ -257,25 +312,33 @@ def add_member_points(request, user_id):
     # Get the member user
     member = get_object_or_404(CustomUser, user_id=user_id)
 
-    # Validate the request data
-    if 'points' not in request.data:
-        return Response({'detail': 'Points field is required'}, status=status.HTTP_400_BAD_REQUEST)
-
-    try:
-        points = float(request.data['points'])
-        if points <= 0:
-            return Response({'detail': 'Points must be positive'}, status=status.HTTP_400_BAD_REQUEST)
-    except (ValueError, TypeError):
-        return Response({'detail': 'Points must be a number'}, status=status.HTTP_400_BAD_REQUEST)
-
-    description = request.data.get('description', 'Points added by house leader')
-
     # Get the house membership of the member
     try:
         member_membership = HouseMembership.objects.get(user=member)
         house = member_membership.house
     except HouseMembership.DoesNotExist:
         return Response({'detail': 'Member is not in any house'}, status=status.HTTP_400_BAD_REQUEST)
+
+    # Leaders add points only to other members of their own house
+    if not is_admin(request.user) and (member == request.user or not is_leader_of(request.user, house)):
+        return Response({'detail': 'You can only add points to other members of a house you lead.'},
+                        status=status.HTTP_403_FORBIDDEN)
+
+    # Validate the request data
+    if 'points' not in request.data:
+        return Response({'detail': 'Points field is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        points = float(request.data['points'])
+    except (ValueError, TypeError):
+        return Response({'detail': 'Points must be a number'}, status=status.HTTP_400_BAD_REQUEST)
+    error = points_error(points)
+    if error:
+        return Response({'detail': error}, status=status.HTTP_400_BAD_REQUEST)
+    if points <= 0:
+        return Response({'detail': 'Points must be positive'}, status=status.HTTP_400_BAD_REQUEST)
+
+    description = request.data.get('description', 'Points added by house leader')
 
     # Create a house point record for the house
     house_record = HousePointRecord.objects.create(
@@ -302,9 +365,9 @@ def edit_point_record(request, record_id):
     """Edit a point record"""
     record = get_object_or_404(HousePointRecord, id=record_id)
 
-    # Check permissions
-    if not is_admin(request.user) and record.added_by != request.user:
-        return Response({'detail': 'You can only edit point records that you added.'},
+    # Check permissions: officers, or the house's current leader
+    if not is_admin(request.user) and not is_leader_of(request.user, record.house):
+        return Response({'detail': 'You can only edit point records of a house you lead.'},
                         status=status.HTTP_403_FORBIDDEN)
 
     # Validate the request data
@@ -313,10 +376,13 @@ def edit_point_record(request, record_id):
 
     try:
         points = float(request.data['points'])
-        if points <= 0:
-            return Response({'detail': 'Points must be positive'}, status=status.HTTP_400_BAD_REQUEST)
     except (ValueError, TypeError):
         return Response({'detail': 'Points must be a number'}, status=status.HTTP_400_BAD_REQUEST)
+    error = points_error(points)
+    if error:
+        return Response({'detail': error}, status=status.HTTP_400_BAD_REQUEST)
+    if points <= 0:
+        return Response({'detail': 'Points must be positive'}, status=status.HTTP_400_BAD_REQUEST)
 
     description = request.data.get('description', record.description)
 
@@ -335,6 +401,10 @@ def edit_point_record(request, record_id):
 @permission_classes([permissions.IsAuthenticated])
 def sync_house_points(request):
     """Sync house points - runs the sync script and returns results"""
+    # The sync deletes and rebuilds house records and memberships: officers only
+    if not is_admin(request.user):
+        return Response({'detail': 'Only officers can sync house points.'}, status=status.HTTP_403_FORBIDDEN)
+
     try:
         # Get or create the global sync lock
         sync_lock, created = SyncLock.objects.get_or_create(id=1)
@@ -384,9 +454,9 @@ def delete_point_record(request, record_id):
     """Delete a point record"""
     record = get_object_or_404(HousePointRecord, id=record_id)
 
-    # Check permissions
-    if not is_admin(request.user) and record.added_by != request.user:
-        return Response({'detail': 'You can only delete point records that you added.'},
+    # Check permissions: officers, or the house's current leader
+    if not is_admin(request.user) and not is_leader_of(request.user, record.house):
+        return Response({'detail': 'You can only delete point records of a house you lead.'},
                         status=status.HTTP_403_FORBIDDEN)
 
     # Store information for the response
